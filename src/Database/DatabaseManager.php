@@ -8,8 +8,7 @@ use InvalidArgumentException;
 use PDO;
 use PDOException;
 use RuntimeException;
-use Throwable;
-use Tihloh\Prefab\DatabaseInterface;
+use Tihloh\Prefab\ExtendedDatabaseInterface;
 use Tihloh\Prefab\PdoDatabaseAdapter;
 use Tihloh\Prefab\PrefabConfig;
 use Tihloh\Prefab\PrefabRuntime;
@@ -21,7 +20,7 @@ use Tihloh\Prefab\PrefabRuntime;
  * transactions and a lightweight query builder. Feature/business database
  * behavior belongs outside Core.
  */
-final class DatabaseManager implements DatabaseInterface
+final class DatabaseManager implements ExtendedDatabaseInterface
 {
     /** @var array<string, PDO> */
     private array $connections = [];
@@ -149,41 +148,45 @@ final class DatabaseManager implements DatabaseInterface
 
     public function select(string $sql, array $bindings = [], ?string $connection = null): array
     {
-        return PrefabRuntime::traceCall('database', 'select', [
-            'sql' => $sql,
-            'bindings' => $bindings,
-        ], function () use ($sql, $bindings, $connection): array {
-            $statement = $this->connection($connection)->prepare($sql);
-            $statement->execute($bindings);
-            return $statement->fetchAll(PDO::FETCH_ASSOC);
-        });
+        return PrefabRuntime::traceCall('database', 'select', ['sql' => $sql, 'bindings' => $bindings], fn (): array =>
+            SqlExecutor::execute($this->connection($connection), $sql, $bindings)->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    public function selectOne(string $sql, array $bindings = [], ?string $connection = null): ?array
+    {
+        return PrefabRuntime::traceCall('database', 'selectOne', ['sql' => $sql, 'bindings' => $bindings], fn (): ?array =>
+            SqlExecutor::one($this->connection($connection), $sql, $bindings));
+    }
+
+    /** Return false for no row; preserve SQL NULL, zero and empty strings. */
+    public function scalar(string $sql, array $bindings = [], ?string $connection = null): mixed
+    {
+        return PrefabRuntime::traceCall('database', 'scalar', ['sql' => $sql, 'bindings' => $bindings], fn (): mixed =>
+            SqlExecutor::scalar($this->connection($connection), $sql, $bindings));
     }
 
     public function statement(string $sql, array $bindings = [], ?string $connection = null): bool
     {
-        return PrefabRuntime::traceCall('database', 'statement', [
-            'sql' => $sql,
-            'bindings' => $bindings,
-        ], function () use ($sql, $bindings, $connection): bool {
-            $statement = $this->connection($connection)->prepare($sql);
-            return $statement->execute($bindings);
-        });
+        return PrefabRuntime::traceCall('database', 'statement', ['sql' => $sql, 'bindings' => $bindings], fn (): bool =>
+            SqlExecutor::statement($this->connection($connection), $sql, $bindings));
     }
 
-    public function transaction(callable $callback, ?string $connection = null): mixed
+    /** Execute raw SQL once; return the driver's affected-row count. */
+    public function affectingStatement(string $sql, array $bindings = [], ?string $connection = null): int
+    {
+        return PrefabRuntime::traceCall('database', 'affectingStatement', ['sql' => $sql, 'bindings' => $bindings], fn (): int =>
+            SqlExecutor::execute($this->connection($connection), $sql, $bindings)->rowCount());
+    }
+
+    public function inTransaction(?string $connection = null): bool
+    {
+        return $this->connection($connection)->inTransaction();
+    }
+
+    public function transaction(callable $callback, ?string $connection = null, int $attempts = 1): mixed
     {
         $pdo = $this->connection($connection);
-        $pdo->beginTransaction();
-        try {
-            $result = $callback($this, $pdo);
-            $pdo->commit();
-            return $result;
-        } catch (Throwable $exception) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $exception;
-        }
+        return TransactionRunner::run($pdo, fn () => $callback($this, $pdo), $attempts);
     }
 
     public function lastInsertId(?string $name = null): string|false
@@ -198,6 +201,9 @@ final class DatabaseManager implements DatabaseInterface
 
     public function set(string $name, PDO|array $definition): self
     {
+        if (isset($this->connections[$name]) && $this->connections[$name]->inTransaction()) {
+            throw new RuntimeException('Cannot replace an active transaction connection.');
+        }
         $this->definitions[$name] = $definition;
         // Replacing a definition invalidates its cached PDO instance.
         unset($this->connections[$name]);
